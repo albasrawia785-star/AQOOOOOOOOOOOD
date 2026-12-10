@@ -278,17 +278,115 @@ jobs:
               throw new Error("Custom ic_launcher.png was not copied to " + verifyIcon);
             }
             console.log("Installed custom Android launcher icons & splash screen cleanly.");
-          '
 
-      - name: Build Android APK
+            // Configure fixed release signing keystore + monotonically increasing versionCode
+            const destKeystore = path.join("android", "app", "aqood-release.p12");
+            const secretB64 = (process.env.ANDROID_KEYSTORE_BASE64 || "").trim();
+            if (secretB64) {
+              fs.writeFileSync(destKeystore, Buffer.from(secretB64, "base64"));
+              console.log("Installed release keystore from GitHub Secret.");
+            } else {
+              const bundledKeystore = path.join("native", "android", "aqood-release.p12");
+              if (!fs.existsSync(bundledKeystore)) {
+                throw new Error("Missing fixed release keystore: " + bundledKeystore);
+              }
+              fs.copyFileSync(bundledKeystore, destKeystore);
+              console.log("Installed fixed project release keystore.");
+            }
+
+            const ksStorePass = process.env.ANDROID_KEYSTORE_PASSWORD || "AqoodPro2026ReleaseKey";
+            const ksAlias = process.env.ANDROID_KEY_ALIAS || "aqoodpro";
+            const ksKeyPass = process.env.ANDROID_KEY_PASSWORD || ksStorePass;
+
+            const ksPropsContent = [
+              "storeFile=aqood-release.p12",
+              "storeType=PKCS12",
+              "storePassword=" + ksStorePass,
+              "keyAlias=" + ksAlias,
+              "keyPassword=" + ksKeyPass,
+              ""
+            ].join("\n");
+            fs.writeFileSync(path.join("android", "keystore.properties"), ksPropsContent, "utf8");
+
+            const appBuildGradlePath = path.join("android", "app", "build.gradle");
+            if (!fs.existsSync(appBuildGradlePath)) {
+              throw new Error("Missing android/app/build.gradle");
+            }
+            let gradle = fs.readFileSync(appBuildGradlePath, "utf8");
+
+            const runNum = Math.max(1, Number.parseInt(process.env.GITHUB_RUN_NUMBER || "1", 10) || 1);
+            const nextVersionCode = runNum + 1;
+            const nextVersionName = "1.0." + runNum;
+
+            if (!/versionCode\s+\d+/.test(gradle)) {
+              throw new Error("Could not find versionCode in android/app/build.gradle");
+            }
+            gradle = gradle.replace(/versionCode\s+\d+/, "versionCode " + nextVersionCode);
+            gradle = gradle.replace(/versionName\s+"[^"]*"/, "versionName \"" + nextVersionName + "\"");
+
+            if (!gradle.includes("signingConfigs")) {
+              const signingBlock = [
+                "    signingConfigs {",
+                "        release {",
+                "            def ksPropsFile = rootProject.file(\"keystore.properties\")",
+                "            def ksProps = new java.util.Properties()",
+                "            if (ksPropsFile.exists()) {",
+                "                ksPropsFile.withInputStream { ksProps.load(it) }",
+                "            }",
+                "            storeFile file(\"aqood-release.p12\")",
+                "            storeType ksProps.getProperty(\"storeType\", \"PKCS12\")",
+                "            storePassword ksProps.getProperty(\"storePassword\")",
+                "            keyAlias ksProps.getProperty(\"keyAlias\")",
+                "            keyPassword ksProps.getProperty(\"keyPassword\")",
+                "        }",
+                "    }"
+              ].join("\n");
+              gradle = gradle.replace(/(\bbuildTypes\s*\{)/, signingBlock + "\n$1");
+            }
+
+            if (!/signingConfig\s+signingConfigs\.release/.test(gradle)) {
+              gradle = gradle.replace(
+                /(buildTypes\s*\{[\s\S]*?\brelease\s*\{)/,
+                "$1\n            signingConfig signingConfigs.release"
+              );
+            }
+
+            fs.writeFileSync(appBuildGradlePath, gradle, "utf8");
+            console.log("Configured release signing & versionCode=" + nextVersionCode + " versionName=" + nextVersionName);
+          '
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+
+      - name: Verify Keystore & Build Signed Release Android APK
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           cd "$PROJECT_DIR/android"
+          KS_PASS="${ANDROID_KEYSTORE_PASSWORD:-AqoodPro2026ReleaseKey}"
+          keytool -list -keystore app/aqood-release.p12 -storetype PKCS12 -storepass "$KS_PASS"
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon
+          ./gradlew assembleRelease --no-daemon
+
+          RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$RELEASE_APK" ]; then
+            echo "ERROR: Signed release APK was not generated at $RELEASE_APK"
+            ls -la app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+
+          APKSIGNER_BIN=$(find "${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER_BIN" ]; then
+            "$APKSIGNER_BIN" verify --print-certs "$RELEASE_APK"
+          fi
+
+          mv "$RELEASE_APK" app/build/outputs/apk/release/Aqood-Pro-Release.apk
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
           name: Aqood-Pro-Android-APK
-          path: "**/android/app/build/outputs/apk/debug/*.apk"
+          path: "**/android/app/build/outputs/apk/release/*.apk"
           if-no-files-found: error
